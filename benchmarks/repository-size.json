@@ -1,0 +1,10 @@
+{
+  "payload_files": 169,
+  "payload_bytes": 1351191,
+  "git_metadata_bytes_at_measurement": 362152,
+  "lfs_object_bytes": 0,
+  "limit_bytes": 1073741824,
+  "model_weights_present": false,
+  "note": "Payload excludes .git and generated caches; Git bytes are a point-in-time observation, not part of official shallow submission size",
+  "within_payload_limit": true
+}
