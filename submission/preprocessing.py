@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import numpy as np
-import torch
 
 VITAL_SCALE = np.array([100, 100, 7, 200, 200, 50, 50, 300,
                         1, 1, 1, 1, 1, 1, 20, 20, 20], np.float32)
@@ -29,7 +28,8 @@ def pack(observation: dict) -> dict[str, np.ndarray]:
     }
 
 
-def tensor_batch(observations: list[dict], device="cpu") -> dict[str, torch.Tensor]:
+def tensor_batch(observations: list[dict], device="cpu") -> dict:
+    import torch  # imported here so training workers can use pack() without loading PyTorch
     packed = [pack(o) for o in observations]
     return {k: torch.as_tensor(np.stack([p[k] for p in packed]), device=device)
             for k in packed[0]}

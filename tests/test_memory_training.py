@@ -4,10 +4,11 @@ import psutil
 import pytest
 import torch
 
-from submission.model import MemoryPolicy, SpatialPolicy, build_model, policy_stats
+from submission.model import MemoryPolicy, SpatialPolicy, build_model, buttons, policy_stats
 from training.actions import evaluate_actions, sample
 from training.fleet import Fleet, OBSERVATION, PRIVILEGED, Progress
 from training.mapgen import generate
+from training.numpy_policy import NumpyPolicy, sample as numpy_sample
 from training.train_memory import Critic, advantages, values
 
 
@@ -56,10 +57,38 @@ def test_route_reward_cannot_be_farmed_by_walking_back_and_forth():
     assert first > .1 and max(repeats) <= 0
 
 
+def test_numpy_workers_compute_the_same_policy():
+    torch.manual_seed(1)
+    rng = np.random.default_rng(1)
+    model = MemoryPolicy(hidden_size=64)
+    with torch.no_grad():
+        for p in model.parameters():
+            p.add_(torch.randn_like(p) * .05)
+    twin = NumpyPolicy(model.config)
+    twin.load({k: v.numpy() for k, v in model.state_dict().items()})
+    for entities in (0, 3, 32):
+        count = np.array([0, entities, entities // 2, entities])
+        mask = (np.arange(32) < count[:, None]).astype(np.float32)
+        obs = dict(distance=rng.random((4, 64), np.float32), hit_type=rng.integers(0, 6, (4, 64)).astype(np.uint8),
+                   vitals=rng.normal(size=(4, 17)).astype(np.float32), mask=mask,
+                   entities=rng.normal(size=(4, 32, 5)).astype(np.float32) * mask[..., None],
+                   entity_type=(rng.integers(1, 12, (4, 32)) * mask).astype(np.uint8))
+        state = (rng.normal(size=(4, 64)).astype(np.float32), rng.integers(0, 2, (4, 9)).astype(np.int8),
+                 np.array([0, 1, 0, 0], np.float32))
+        with torch.no_grad():
+            logits, _, hidden = model({k: torch.from_numpy(v) for k, v in obs.items()}, *map(torch.from_numpy, state))
+        fast_logits, fast_hidden = twin(obs, *state)
+        assert np.allclose(fast_logits, logits, atol=1e-4) and np.allclose(fast_hidden, hidden, atol=1e-4)
+        groups, log_prob, pressed = numpy_sample(fast_logits, rng)
+        expected, _ = evaluate_actions(logits, torch.from_numpy(groups))
+        assert np.allclose(log_prob, expected, atol=1e-4)
+        assert np.array_equal(pressed, buttons(torch.from_numpy(groups)).numpy())
+
+
 def test_worker_rollout_replays_exactly_and_leaves_no_engines():
     torch.manual_seed(0)
     model = MemoryPolicy(hidden_size=64)
-    fleet = Fleet(processes=1, engines=2, seed=5, pack_size=1, length=32, chunk=16)
+    fleet = Fleet(processes=1, engines=2, seed=5, pack_size=1, length=32, chunk=16, hidden=64)
     children = [c for p in fleet.processes for c in psutil.Process(p.pid).children(recursive=True)]
     try:
         fleet.start(model, np.zeros(4, np.int64))

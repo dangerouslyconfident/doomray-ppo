@@ -9,6 +9,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import math
 import multiprocessing as mp
+from multiprocessing import shared_memory
 import os
 from pathlib import Path
 import queue
@@ -227,18 +228,31 @@ class Engines:
                 slot.env.close()
 
 
-def _collect(engines, model, state, length):
+def _layout(length, count, chunk, hidden):
+    """Shape and type of every rollout array for `count` engines: (time, engine, ...)."""
+    out = {k: ((length + 1, count, *FIELDS[k][0]), FIELDS[k][1]) for k in (*OBSERVATION, "privileged")}
+    out.update(previous=((length + 1, count, 9), np.int8), start=((length + 1, count), np.float32),
+               hidden=((length // chunk, count, hidden), np.float32), action=((length, count, 6), np.int64),
+               log_prob=((length, count), np.float32), reward=((length, count), np.float32),
+               terminated=((length, count), bool), truncated=((length, count), bool))
+    return out
+
+
+def _buffers(layout, name=None):
+    """Arrays over one shared-memory block; created when no name is given."""
+    size = lambda spec: (int(np.prod(spec[0], dtype=np.int64)) * np.dtype(spec[1]).itemsize + 63) // 64 * 64
+    memory = shared_memory.SharedMemory(name=name, create=name is None, size=sum(map(size, layout.values())))
+    arrays, offset = {}, 0
+    for k, (shape, dtype) in layout.items():
+        arrays[k] = np.ndarray(shape, dtype, memory.buf, offset)
+        offset += size((shape, dtype))
+    return memory, arrays
+
+
+def _collect(engines, model, state, length, chunk, data, rng):
     """`length` transitions from every engine, plus the observation that follows the last one."""
-    import torch
-    from submission.model import buttons
-    from training.actions import sample
+    from training.numpy_policy import sample
     arrays, n = engines.arrays, len(engines.slots)
-    data = {k: np.zeros((length + 1, n, *FIELDS[k][0]), FIELDS[k][1]) for k in (*OBSERVATION, "privileged")}
-    data.update(previous=np.zeros((length + 1, n, 9), np.int8), start=np.zeros((length + 1, n), np.float32),
-                hidden=np.zeros((length + 1, n, model.hidden_size), np.float32),
-                action=np.zeros((length, n, 6), np.int64), log_prob=np.zeros((length, n), np.float32),
-                reward=np.zeros((length, n), np.float32), terminated=np.zeros((length, n), bool),
-                truncated=np.zeros((length, n), bool))
     clock, episodes, ready, first = np.zeros(n, np.int64), [], np.arange(n), True
     while True:
         if not first:
@@ -251,20 +265,22 @@ def _collect(engines, model, state, length):
         t = clock[ready]
         for k in (*OBSERVATION, "privileged"):
             data[k][t, ready] = arrays[k][ready]
-        for k in ("previous", "start", "hidden"):
+        for k in ("previous", "start"):
             data[k][t, ready] = state[k][ready]
+        keep = ready[(t % chunk == 0) & (t < length)]  # memory is only needed at chunk starts
+        data["hidden"][clock[keep] // chunk, keep] = state["hidden"][keep]
         go = ready[t < length]
         if len(go):
-            obs = {k: torch.from_numpy(arrays[k][go]) for k in OBSERVATION}
-            logits, _, hidden = model(obs, *(torch.from_numpy(state[k][go]) for k in ("hidden", "previous", "start")))
-            groups, log_prob = sample(logits)
-            pressed, t = buttons(groups).numpy(), clock[go]
-            data["action"][t, go], data["log_prob"][t, go] = groups.numpy(), log_prob.numpy()
-            state["hidden"][go], state["previous"][go] = hidden.numpy(), pressed
+            obs = {k: arrays[k][go] for k in OBSERVATION}
+            logits, hidden = model(obs, state["hidden"][go], state["previous"][go], state["start"][go])
+            groups, log_prob, pressed = sample(logits, rng)
+            t = clock[go]
+            data["action"][t, go], data["log_prob"][t, go] = groups, log_prob
+            state["hidden"][go], state["previous"][go] = hidden, pressed
             arrays["action"][go] = pressed
             engines.send(go)
         if (clock >= length).all():
-            return data, episodes
+            return episodes
         ready, finished = engines.receive()
         episodes += finished
 
@@ -312,15 +328,15 @@ def _run_at_full_speed():
             kernel.CloseHandle(handle)
 
 
-def _serve(pipe, count, seed, pack_size, length, chunk):
+def _serve(pipe, count, first, total, seed, pack_size, length, chunk, hidden, memory_name):
     engines = None
     try:
         job = _die_together()  # noqa: F841 (the handle must stay open for the life of the process)
-        import torch
-        from submission.model import build_model
         from training.mapgen import generate, write_pack
-        torch.set_num_threads(1)
-        torch.manual_seed(seed)
+        from training.numpy_policy import NumpyPolicy
+        memory, whole = _buffers(_layout(length, total, chunk, hidden), memory_name)
+        data = {k: v[:, first:first + count] for k, v in whole.items()}  # this worker's columns
+        noise = np.random.default_rng(seed)
         rng = random.Random(seed)
         layouts = [generate(kind, level, 10_000_000 + rng.randrange(2 ** 40))
                    for kind in KINDS for level in range(MAX_LEVEL + 1) for _ in range(pack_size)]
@@ -332,22 +348,15 @@ def _serve(pipe, count, seed, pack_size, length, chunk):
             if not os.environ.get("DOOMRAY_THROTTLE"):
                 _run_at_full_speed()
             pipe.send(("ready", None))
-            model = state = None
-            with torch.inference_mode():
-                while True:
-                    message = pipe.recv()
-                    if message is None:
-                        break
-                    config, weights, levels = message
-                    if model is None:
-                        model = build_model(config).eval()
-                        state = dict(hidden=np.zeros((count, model.hidden_size), np.float32),
-                                     previous=np.zeros((count, 9), np.int8), start=np.ones(count, np.float32))
-                    model.load_state_dict({k: torch.from_numpy(v) for k, v in weights.items()})
-                    engines.levels[:] = levels
-                    data, episodes = _collect(engines, model, state, length)
-                    data["hidden"] = data["hidden"][:length:chunk]  # memory is only needed at chunk starts
-                    pipe.send(("rollout", (data, episodes)))
+            model = None
+            state = dict(hidden=np.zeros((count, hidden), np.float32), previous=np.zeros((count, 9), np.int8),
+                         start=np.ones(count, np.float32))
+            while (message := pipe.recv()) is not None:
+                config, weights, levels = message
+                model = model or NumpyPolicy(config)
+                model.load(weights)
+                engines.levels[:] = levels
+                pipe.send(("rollout", _collect(engines, model, state, length, chunk, data, noise)))
             engines.close()
             os.chdir(tempfile.gettempdir())
     except (EOFError, KeyboardInterrupt):
@@ -365,14 +374,19 @@ def _mapinfo(text):
 
 
 class Fleet:
-    def __init__(self, processes=14, engines=5, seed=0, pack_size=5, length=128, chunk=32):
+    def __init__(self, processes=14, engines=5, seed=0, pack_size=5, length=128, chunk=32, hidden=256):
         self.count = processes * engines
+        for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+            os.environ[name] = "1"  # inherited by the workers; this process has already loaded its libraries
+        self.memory, self.arrays = _buffers(_layout(length, self.count, chunk, hidden))
         context = mp.get_context("spawn")
         self.pipes, self.processes = [], []
         for p in range(processes):
             here, there = context.Pipe()
             process = context.Process(target=_serve, daemon=True,
-                                      args=(there, engines, seed * 977 + p, pack_size, length, chunk))
+                                      args=(
+                there, engines, p * engines, self.count, seed * 977 + p, pack_size, length, chunk, hidden,
+                self.memory.name))
             process.start()
             there.close()
             self.pipes.append(here)
@@ -400,10 +414,9 @@ class Fleet:
             pipe.send((model.config, weights, levels))
 
     def finish(self):
-        """Wait for every worker's rollout; arrays are (time, engine, ...)."""
-        parts = [self._receive(pipe) for pipe in self.pipes]
-        data = {k: np.concatenate([p[0][k] for p in parts], 1) for k in parts[0][0]}
-        return data, [e for p in parts for e in p[1]]
+        """Wait for every worker, then copy the rollout out so the next one can start."""
+        episodes = [e for pipe in self.pipes for e in self._receive(pipe)]
+        return {k: v.copy() for k, v in self.arrays.items()}, episodes
 
     def close(self):
         for pipe in self.pipes:
@@ -423,3 +436,9 @@ class Fleet:
         for process in self.processes:
             if process.is_alive():
                 process.terminate()
+        self.arrays = {}
+        try:
+            self.memory.close()
+            self.memory.unlink()
+        except BufferError:
+            pass

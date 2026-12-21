@@ -134,6 +134,7 @@ def main(argv=None):
     ap.add_argument("--hidden", type=int, default=256)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--snapshot-minutes", type=float, default=15)
+    ap.add_argument("--max-failures", type=int, default=5, help="worker restarts before giving up")
     ap.add_argument("--device", default="cuda")
     args = ap.parse_args(argv)
     if args.rollout % args.chunk:
@@ -152,7 +153,12 @@ def main(argv=None):
         optimizer.load_state_dict(saved["optimizer"])
         steps, updates, levels = saved["trained_steps"], saved["updates"], np.array(saved["levels"])
     args.out.mkdir(parents=True, exist_ok=True)
-    fleet = Fleet(args.processes, args.engines, args.seed + updates, args.pack_size, args.rollout, args.chunk)
+
+    def new_fleet():
+        return Fleet(args.processes, args.engines, args.seed + updates, args.pack_size, args.rollout, args.chunk,
+                     args.hidden)
+
+    fleet, failures = new_fleet(), 0
     n, first = fleet.count, steps
     recent = {k: deque(maxlen=60) for k in KINDS}
     window = deque(maxlen=400)
@@ -166,7 +172,17 @@ def main(argv=None):
                 optimizer.param_groups[0]["lr"] = args.lr + (args.final_lr - args.lr) * fraction
                 entropy_coef = args.entropy + (args.final_entropy - args.entropy) * fraction
                 t0 = time.perf_counter()
-                arrays, episodes = fleet.finish()
+                try:
+                    arrays, episodes = fleet.finish()
+                except (RuntimeError, TimeoutError, OSError, EOFError) as error:
+                    failures += 1
+                    print(f"Worker failure {failures}: {error}", flush=True)
+                    if failures > args.max_failures:
+                        raise
+                    fleet.close()
+                    fleet = new_fleet()  # fresh episodes; the networks and optimizer are untouched
+                    fleet.start(model, levels)
+                    continue
                 # The next rollout is collected with this policy while the GPU trains on the last one.
                 fleet.start(model, levels)
                 for e in episodes:

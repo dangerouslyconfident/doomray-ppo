@@ -9,13 +9,13 @@ from submission.preprocessing import tensor_batch
 
 
 class DoomAgent:
-    def __init__(self, observation_space, action_space, device):
+    def __init__(self, observation_space, action_space, device, checkpoint=None):
         torch.set_num_threads(1)
         self.device = torch.device(device)
         self.observation_space, self.action_space = observation_space, action_space
         if tuple(action_space.shape) != (9,) or tuple(observation_space["vitals"].shape) != (17,):
             raise ValueError("DoomAgent requires the official 1.0.0-draft spaces")
-        checkpoint = torch.load(Path(__file__).parent / "weights" / "best_model.pt",
+        checkpoint = torch.load(checkpoint or Path(__file__).parent / "weights" / "best_model.pt",
                                 map_location="cpu", weights_only=True)
         if checkpoint.get("trained_steps", 0) <= 0 or checkpoint.get("updates", 0) <= 0:
             raise ValueError("A genuinely trained checkpoint is required")
