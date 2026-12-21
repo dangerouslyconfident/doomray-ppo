@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 import numpy as np
 import torch
-from submission.model import SpatialPolicy, action_groups, buttons
+from submission.model import action_groups, build_model, buttons
 from submission.preprocessing import tensor_batch
 
 
@@ -21,7 +21,7 @@ class DoomAgent:
             raise ValueError("A genuinely trained checkpoint is required")
         if checkpoint.get("contract_version") != "1.0.0-draft":
             raise ValueError("Checkpoint contract version mismatch")
-        self.model = SpatialPolicy(**checkpoint["model_config"]).to(self.device)
+        self.model = build_model(checkpoint["model_config"]).to(self.device)
         self.model.load_state_dict(checkpoint["model"])
         self.model.eval()
         self.deterministic = checkpoint.get("deterministic", False)

@@ -8,7 +8,7 @@ import time
 import numpy as np
 import torch
 from doom_env import CONTRACT_VERSION, make_env
-from submission.model import SpatialPolicy, action_groups, buttons
+from submission.model import action_groups, build_model, buttons
 from submission.preprocessing import tensor_batch
 from training.rewards import EpisodeMetrics
 from training.maps import load_verified_maps
@@ -24,7 +24,7 @@ def evaluate(checkpoint_path, maps, seeds=(0,), ticks=2100, deterministic=None, 
     if checkpoint["contract_version"] != CONTRACT_VERSION or checkpoint["trained_steps"] <= 0:
         raise ValueError("Not a trained checkpoint for this contract")
     deterministic = decision_mode(checkpoint, deterministic)
-    model = SpatialPolicy(**checkpoint["model_config"]).to(device).eval()
+    model = build_model(checkpoint["model_config"]).to(device).eval()
     model.load_state_dict(checkpoint["model"])
     episodes, latencies = [], []
     for spec in maps:
