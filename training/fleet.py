@@ -22,7 +22,7 @@ import numpy as np
 
 from training.mapgen import KINDS, MAX_LEVEL, TILE
 
-KIND_WEIGHTS = (1.0, 1.2, 1.8, 2.5)
+KIND_WEIGHTS = (2.2, 0.8, 1.5, 3.0)
 PRIVILEGED = 14
 REWARD_SCALE = 0.2
 FIELDS = dict(distance=((64,), np.float32), hit_type=((64,), np.uint8), vitals=((17,), np.float32),
