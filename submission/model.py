@@ -109,3 +109,84 @@ class SpatialPolicy(nn.Module):
                                        previous_action.float()], -1))
         next_hidden = self.gru(latent, hidden) if self.recurrent else latent
         return self.actor(next_hidden), self.critic(next_hidden).squeeze(-1), next_hidden
+
+
+class MemoryPolicy(nn.Module):
+    """Larger recurrent policy: ray convolutions, attention over entities and a GRU memory.
+
+    Uses the same call signature as SpatialPolicy. The value output is None here because the
+    critic also sees privileged training state and therefore lives in training/, not in the release.
+    """
+
+    recurrent = True
+
+    def __init__(self, hidden_size=256, ray_channels=48, entity_size=64):
+        super().__init__()
+        self.config = dict(arch="memory", hidden_size=hidden_size, ray_channels=ray_channels,
+                           entity_size=entity_size)
+        self.hidden_size = hidden_size
+        bearing = torch.arange(64) * (2 * torch.pi / 64)
+        self.register_buffer("bearing", torch.stack([bearing.sin(), bearing.cos()], -1))
+        self.hit_embed = nn.Embedding(6, 6)
+        c = ray_channels
+        self.ray_conv = nn.Sequential(
+            nn.Conv1d(10, c, 5, padding=2, padding_mode="circular"), nn.ReLU(),
+            nn.Conv1d(c, c, 5, stride=2, padding=2, padding_mode="circular"), nn.ReLU(),
+            nn.Conv1d(c, c, 3, stride=2, padding=1, padding_mode="circular"), nn.ReLU(),
+            nn.Flatten(), nn.Linear(c * 16, 192), nn.LayerNorm(192), nn.ReLU())
+        e = entity_size
+        self.entity_embed = nn.Embedding(12, 16, padding_idx=0)
+        self.entity_mlp = nn.Sequential(nn.Linear(6 + 16, e), nn.ReLU(), nn.Linear(e, e), nn.ReLU())
+        self.entity_score = nn.Linear(e, 4)
+        self.vitals_mlp = nn.Sequential(nn.Linear(17 + 9, 64), nn.ReLU())
+        self.fusion = nn.Sequential(nn.Linear(192 + 4 * e + e + 64, hidden_size),
+                                    nn.LayerNorm(hidden_size), nn.ReLU())
+        self.gru = nn.GRUCell(hidden_size, hidden_size)
+        self.head = nn.Sequential(nn.Linear(2 * hidden_size, hidden_size), nn.ReLU())
+        self.actor = nn.Linear(hidden_size, sum(GROUP_SIZES))
+        for module in self.modules():
+            if isinstance(module, (nn.Linear, nn.Conv1d)):
+                nn.init.orthogonal_(module.weight, gain=2 ** .5)
+                nn.init.zeros_(module.bias)
+        nn.init.orthogonal_(self.actor.weight, gain=0.01)
+
+    def initial_state(self, batch_size=1, device=None):
+        return torch.zeros(batch_size, self.hidden_size, device=device or next(self.parameters()).device)
+
+    def encode(self, obs, previous_action, episode_start):
+        """Everything before the memory, so training can batch it over whole sequences."""
+        b = obs["distance"].shape[0]
+        distance = obs["distance"].unsqueeze(-1)
+        near = torch.exp(-distance * 8)  # resolution where doors, walls and pickups matter
+        ray = torch.cat([distance, near, self.hit_embed(obs["hit_type"].long()),
+                         self.bearing.expand(b, -1, -1)], -1)
+        spatial = self.ray_conv(ray.transpose(1, 2))
+        features = obs["entities"]
+        near = torch.exp(-features[..., :1] * 16)  # features are distance / 4096 here
+        entity = self.entity_mlp(torch.cat([features, near, self.entity_embed(obs["entity_type"].long())], -1))
+        absent = obs["mask"].unsqueeze(-1) == 0
+        weights = self.entity_score(entity).masked_fill(absent, -1e4).softmax(1) * ~absent
+        attended = torch.einsum("bne,bnk->bke", entity, weights).flatten(1)
+        maximum = entity.masked_fill(absent, 0).amax(1)  # ReLU features are non-negative
+        previous = previous_action.float() * (1 - episode_start.float()).unsqueeze(-1)
+        vitals = self.vitals_mlp(torch.cat([obs["vitals"], previous], -1))
+        return self.fusion(torch.cat([spatial, attended, maximum, vitals], -1))
+
+    def remember(self, latent, hidden, episode_start):
+        return self.gru(latent, hidden * (1 - episode_start.float()).unsqueeze(-1))
+
+    def decide(self, latent, hidden):
+        features = self.head(torch.cat([latent, hidden], -1))
+        return self.actor(features), features
+
+    def forward(self, obs, hidden, previous_action, episode_start):
+        latent = self.encode(obs, previous_action, episode_start)
+        hidden = self.remember(latent, hidden, episode_start)
+        return self.decide(latent, hidden)[0], None, hidden
+
+
+def build_model(config):
+    """Create the network described by a checkpoint's model_config."""
+    config = dict(config)
+    arch = config.pop("arch", "spatial")
+    return {"spatial": SpatialPolicy, "memory": MemoryPolicy}[arch](**config)
